@@ -79,10 +79,14 @@ class IKFOps(threading.Thread):
         self.connected = False
         self._connecting = False
         self._quitting = False     # 正在退出（退出期间禁止触发新的自动重连）
+        self._io = None            # 串行化蓝牙读写（asyncio.Lock，在 run() 里创建）
+        self.last_ld = None        # 上次读到的 LDAC，避免每次都重复查询
+        self.last_bt = None        # 上次读到的电量
 
     def run(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
+        self._io = asyncio.Lock()  # 同一时刻只允许一个协程读写 BLE
         self.loop.run_forever()
 
     # ---- 提交协程到后台 loop ----
@@ -129,9 +133,9 @@ class IKFOps(threading.Thread):
             self.connected = True
             self.q.put(("state", True))
             self.q.put(("log", f"已连接 {self.mac}  写={c.wr_uuid}"))
-            # 连接后查询一次当前状态
+            # 连接后查询一次当前状态（全量：恢复记忆需要真实 LDAC 值）
             await asyncio.sleep(0.3)
-            await self._query_status()
+            await self._query_status(full=True)
         except Exception as e:
             self.connected = False
             self.q.put(("state", False))
@@ -210,9 +214,11 @@ class IKFOps(threading.Thread):
         if c is None:
             self.q.put(("log", "未连接，无法发送"))
             return
-        await c.set_anc(mode, level if level is not None else 0x03)
+        async with self._io:
+            await c.set_anc(mode, level if level is not None else 0x03)
         self.q.put(("log", f"已发送降噪指令: 模式=0x{mode:02X} 档=0x{level or 0:02X}"))
-        await asyncio.sleep(0.4)
+        # 只回读降噪本身（约 0.4 秒），不再顺带查 LDAC 和电量，否则界面要等三趟
+        await asyncio.sleep(0.3)
         await self._query_status()
 
     def set_ldac(self, on):
@@ -224,39 +230,50 @@ class IKFOps(threading.Thread):
         if c is None:
             self.q.put(("log", "未连接，无法发送"))
             return
-        await c.set_ldac(on)
+        async with self._io:
+            await c.set_ldac(on)
         self.q.put(("log", f"已发送 LDAC: {'开' if on else '关'} (开/关会短暂断连)"))
         await asyncio.sleep(0.5)
-        await self._query_status()
+        await self._query_status(full=True)
 
     def query(self):
         with self.busy:
-            return self.submit(self._query_status())
+            return self.submit(self._query_status(full=True))
 
-    def query_silent(self):
+    def query_silent(self, full=False):
         """周期轮询：只刷新 UI，不刷日志、不中断正在执行的命令。"""
         if self.busy.locked():
             return None
         with self.busy:
-            return self.submit(self._query_status(silent=True))
+            return self.submit(self._query_status(silent=True, full=full))
 
-    async def _query_status(self, silent=False):
-        """读取真实状态并回报。silent=True 时只刷新 UI 不刷日志（供周期轮询用）。"""
+    async def _query_status(self, silent=False, full=False):
+        """读取真实状态并回报。silent=True 时只刷新 UI 不刷日志（供周期轮询用）。
+
+        full=False 时只读降噪（1 次往返），LDAC/电量沿用上次结果，
+        避免每 3 秒都发 3 条查询把链路占满、让用户点按后要等好几秒。"""
         c = self._client
         if c is None:
             return None
         try:
-            m, l = await c.query_anc()
-            await asyncio.sleep(0.15)
-            ld = await c.query_ldac()
-            await asyncio.sleep(0.15)
-            bt = await c.query_battery()
+            async with self._io:
+                m, l = await c.query_anc()
+                ld, bt = self.last_ld, self.last_bt
+                if full:
+                    await asyncio.sleep(0.15)
+                    ld = await c.query_ldac()
+                    await asyncio.sleep(0.15)
+                    bt = await c.query_battery()
+                    if ld is not None:
+                        self.last_ld = ld
+                    if bt is not None:
+                        self.last_bt = bt
             self.q.put(("status", (m, l, ld, bt)))
             if not silent:
                 mode_txt = MODE_NAME.get(m, f"0x{m:02X}") if m is not None else "?"
                 level_txt = LEVEL_NAME.get(l, l) if l is not None else ""
                 ld_txt = "开" if ld == 1 else ("关" if ld == 0 else "?")
-                bt_txt = f"{bt}%" if bt is not None else "?"
+                bt_txt = "?" if bt is None else ("—(固件固定100)" if bt == 100 else f"{bt}%")
                 self.q.put(("log", f"状态: {mode_txt}{'-'+str(level_txt) if m==1 else ''}  LDAC={ld_txt}  电量={bt_txt}"))
         except Exception as e:
             if not silent:
@@ -285,6 +302,7 @@ class IKFPanel:
         self._last_reconn = time.monotonic()  # 上次自动重连时间戳（防抖，初始=启动时刻）
         self._reconn_backoff = 0   # 连续重连失败次数，用于退避（5→10→20→40→60 秒）
         self._quitting = False     # 正在退出：进门后不再触发新的自动重连
+        self._poll_n = 0           # 轮询计数：每 10 次（约 30 秒）才全量刷新 LDAC/电量
 
         self._build_ui()
         self._sync_apply_controls()
@@ -389,6 +407,7 @@ class IKFPanel:
 
     def _apply_anc(self, spec):
         """spec: 'off'/'transparency'/'adaptive'/'light'/'balanced'/'deep'"""
+        self._cancel_restore()   # 用户手动改过，就不再让记忆恢复覆盖这次操作
         if spec in ANC_MODES:      # off / transparency
             mode = ANC_MODES[spec]
             name = "正常" if mode == 0x02 else "通透"
@@ -404,6 +423,7 @@ class IKFPanel:
         save_config(self.cfg)
 
     def _on_ldac_toggle(self):
+        self._cancel_restore()
         on = self.ldac_var.get()
         self.cfg["ldac"] = on
         save_config(self.cfg)
@@ -459,7 +479,8 @@ class IKFPanel:
         try:
             if self.ops.connected:
                 # 连着的状态下周期静默拉取真实状态，UI 始终反映耳机实际
-                self.ops.query_silent()
+                self._poll_n += 1
+                self.ops.query_silent(full=(self._poll_n % 10 == 0))
             if not self.ops.alive() and not self.ops._connecting:
                 # 蓝牙已断开（或从未连上），且没有正在进行的连接
                 if self.ops.connected:
@@ -561,6 +582,14 @@ class IKFPanel:
 
     def _end_restore(self):
         self._restoring = False
+
+    def _cancel_restore(self):
+        """用户手动改了设置：终止未完成的记忆恢复（含 LDAC 断连补设流程），
+        否则恢复流程会在几秒后把用户刚选的档位又覆盖回去，看起来像"切降噪很慢"。"""
+        if self._restore_stage or self._restoring:
+            self._restore_stage = None
+            self._restoring = False
+            self._log("已接管手动设置，取消自动恢复记忆")
 
     # ---------- 自启动 ----------
     def _is_autostart(self):
@@ -717,7 +746,13 @@ class IKFPanel:
         if ld is not None:
             self.ldac_var.set(ld == 1)
         s += f"\nLDAC     : {'开' if ld == 1 else ('关' if ld == 0 else '?')}"
-        s += f"\n电量     : {bt if bt is not None else '?'} %"
+        if bt is None:
+            bt_txt = "?"
+        elif bt == 100:
+            bt_txt = "不支持（固件固定回报 100）"
+        else:
+            bt_txt = f"{bt} %"
+        s += f"\n电量     : {bt_txt}"
         self.var_status.set(s)
         # 把真实状态写回记忆配置，保证“记忆”始终与耳机实际一致（重启后能正确恢复）
         self._sync_cfg_to_real(m, l, ld)
