@@ -115,6 +115,9 @@ class IKF:
     def _on_notify(self, _handle, data):
         b = bytes(data)
         self.last_frames.append(b)
+        # 只留最近 300 条：旧版无限 append，长期挂机会一直涨（内存慢性泄漏）
+        if len(self.last_frames) > 300:
+            del self.last_frames[:-200]
         # 帧: FF SEQ LEN PAYLOAD.. AA
         if len(b) >= 5 and b[0] == 0xFF and b[-1] == 0xAA:
             seq = b[1]; ln = b[2]; payload = b[3:3 + ln]

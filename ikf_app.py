@@ -27,6 +27,61 @@ from ikf_control import IKF, ANC_MODES, ANC_LEVELS, MODE_NAME, LEVEL_NAME
 import win_audio   # 系统音频输出设备查询/切换（只处理 A2DP，与 BLE 控制通道无关）
 
 APP_NAME = r"IKFControlApp"
+APP_VERSION = "0.1.6"
+WIN_TITLE = "iKF-Nano 控制"
+MUTEX_NAME = r"Local\iKF-Nano-Control-SingleInstance"
+
+
+def acquire_single_instance():
+    """保证只有一份程序在跑。
+
+    这是"软件显示连接不上"的头号原因：BLE 控制通道同一时刻只允许一个客户端，
+    开机自启那份已经占着链路，用户再双击图标就会再起一份，两份互相抢，
+    新开的那份永远连不上。用命名互斥量把它挡在启动之前。"""
+    import ctypes
+    try:
+        ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        return ctypes.windll.kernel32.GetLastError() != 183   # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
+
+
+def focus_existing_window(prefix=WIN_TITLE):
+    """把已经在跑的那份窗口叫到前台（它可能正缩在托盘里）。"""
+    import ctypes
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    # 必须显式声明参数类型：64 位下 HWND 是 64 位指针，
+    # 不声明的话 ctypes 按 32 位 int 传参，句柄被截断，永远取不到窗口标题
+    u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.EnumWindows.restype = wintypes.BOOL
+    u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _cb(hwnd, _lparam):
+        buf = ctypes.create_unicode_buffer(256)
+        u32.GetWindowTextW(hwnd, buf, 256)
+        if buf.value.startswith(prefix):
+            found.append(hwnd)
+        return True
+
+    try:
+        u32.EnumWindows(_cb, 0)
+    except Exception:
+        return False
+    if not found:
+        return False
+    hwnd = found[0]
+    try:
+        u32.ShowWindow(hwnd, 9)        # SW_RESTORE
+        u32.SetForegroundWindow(hwnd)
+    except Exception:
+        return False
+    return True
+
 
 def resource_path(name):
     """打包后资源在 _MEIPASS 临时目录，脚本运行则在源码目录。"""
@@ -155,6 +210,9 @@ class IKFOps(threading.Thread):
             self._client = c
             self.wr_uuid = c.wr_uuid
             self.connected = True
+            # 先把"正在连接"放开，再回报连接成功：
+            # 否则界面已经显示"已连接"，用户点降噪却被告知"还在连接"，要白等一秒多
+            self._connecting = False
             self.q.put(("state", True))
             self.q.put(("log", f"已连接 {self.mac}  写={c.wr_uuid}"))
             # 连接后查询一次当前状态（全量：恢复记忆需要真实 LDAC 值）
@@ -316,7 +374,7 @@ class IKFOps(threading.Thread):
 class IKFPanel:
     def __init__(self, root, autostart=False):
         self.root = root
-        root.title("iKF-Nano 控制")
+        root.title(f"{WIN_TITLE} v{APP_VERSION}")
         root.geometry("440x664")
         root.resizable(False, False)
         try:
@@ -337,6 +395,7 @@ class IKFPanel:
         self._quitting = False     # 正在退出：进门后不再触发新的自动重连
         self._manual_retry = False # 用户点过重连但被占用的尝试挡掉 → 结束后自动补一次
         self._poll_n = 0           # 轮询计数：每 10 次（约 30 秒）才全量刷新 LDAC/电量
+        self._last_audio = 0.0     # 上次刷新音频输出状态的时间（避免每 3 秒枚举端点）
 
         self._build_ui()
         self._sync_apply_controls()
@@ -357,6 +416,9 @@ class IKFPanel:
         self.lbl_state.pack(side="left")
         self.btn_reconn = ttk.Button(row, text="重新连接", command=self.try_connect)
         self.btn_reconn.pack(side="right")
+        # 显式退出按钮：关窗口只是缩到托盘，很多人找不到怎么真正退出，
+        # 结果以为关了却又开一份，两份抢同一条蓝牙控制通道
+        ttk.Button(row, text="退出", command=self._quit).pack(side="right", padx=(0, 6))
 
         # 音频通道状态 + 一键切回耳机。
         # 注意：BLE 控制通道连上 ≠ 声音走耳机。放歌走的是经典蓝牙 A2DP，
@@ -545,7 +607,11 @@ class IKFPanel:
                     self._reconn_backoff = min(self._reconn_backoff + 1, 4)  # 失败则拉长下次间隔
         except Exception as e:
             self._log(f"守护异常: {type(e).__name__}: {e}")
-        self._refresh_audio()
+        # 音频端点枚举要走一次 COM + 遍历注册表，没必要每 3 秒都做，15 秒足够
+        now2 = time.monotonic()
+        if now2 - self._last_audio > 15:
+            self._last_audio = now2
+            self._refresh_audio()
         if not self._quitting:
             self.root.after(3000, self._watchdog)
 
@@ -583,6 +649,15 @@ class IKFPanel:
         # 首次连接：先读回耳机真实状态，避免无谓的重复下发
         self._restoring = True
         self._restore_stage = "await_status"
+        # 兜底：状态查询若一直不回，别把"恢复中"永久卡住
+        # （卡住后 _sync_cfg_to_real 会一直跳过，记忆配置就再也不更新了）
+        self.root.after(8000, self._restore_timeout)
+
+    def _restore_timeout(self):
+        if self._restore_stage == "await_status":
+            self._restore_stage = None
+            self._restoring = False
+            self._log("读取耳机状态超时，跳过本次自动恢复")
 
     def _on_status(self, m, l, ld, bt):
         """收到真实状态：若正处于恢复流程，则按差异下发必要指令。"""
@@ -690,32 +765,44 @@ class IKFPanel:
         self._hide_to_tray()
 
     def _hide_to_tray(self):
+        # 托盘建不起来就别藏窗口：藏了又拿不出来，进程会变成"幽灵"
+        if not self._ensure_tray():
+            self._log("托盘不可用，保持窗口显示（请用界面上的「退出」关闭程序）")
+            return
         self.root.withdraw()
-        self._ensure_tray()
 
     def _ensure_tray(self):
         if self.tray_icon:
-            return
+            return True
         try:
             import pystray
             from PIL import Image
             img = Image.open(resource_path("ikf_icon.ico")).convert("RGB")
             img = img.resize((64, 64), Image.LANCZOS)
             menu = pystray.Menu(
-                pystray.MenuItem("显示窗口", self._show_window, default=True),
-                pystray.MenuItem("连接", self.try_connect),
-                pystray.MenuItem("退出", self._quit),
+                # 回调一律转回主线程执行，pystray 自己的线程不碰 Tk
+                pystray.MenuItem("显示窗口", lambda *a: self._call(self._show_window_ui), default=True),
+                pystray.MenuItem("连接", lambda *a: self._call(self.try_connect)),
+                pystray.MenuItem("退出", lambda *a: self._call(self._quit)),
             )
             self.tray_icon = pystray.Icon(APP_NAME, img, "iKF-Nano 控制", menu)
             self.tray_icon.run_detached()
             self._log("已后台驻留到托盘（点击托盘图标可恢复）")
+            return True
         except Exception as e:
             self._log(f"托盘初始化失败: {e}")
+            return False
 
     def _show_window(self, icon=None, item=None):
-        self.root.after(0, self._show_window_ui)
+        self._call(self._show_window_ui)
+
     def _show_window_ui(self):
         self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
         self._log("窗口已恢复")
 
     def _quit(self, icon=None, item=None):
@@ -736,7 +823,7 @@ class IKFPanel:
         def _worker():
             # 断开要等几秒，放后台线程，避免界面卡死
             self.ops.shutdown()
-            self.root.after(0, self._destroy_once)
+            self._call(self._destroy_once)   # 不能从工作线程直接碰 Tk
 
         threading.Thread(target=_worker, daemon=True).start()
         self.root.after(8000, self._destroy_once)   # 兜底：最长等 8 秒强制退出
@@ -751,12 +838,24 @@ class IKFPanel:
     def _log(self, msg):
         self.q.put(("log", msg))
 
+    def _call(self, fn):
+        """把要在主线程执行的动作丢进队列。
+
+        托盘菜单的回调跑在 pystray 自己的线程里，直接碰 Tk 控件是未定义行为
+        （轻则点了没反应，重则整个界面卡死/崩溃）。"""
+        self.q.put(("call", fn))
+
     def _poll_queue(self):
         try:
             while True:
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     self._append_log(payload)
+                elif kind == "call":
+                    try:
+                        payload()
+                    except Exception as e:
+                        self._append_log(f"后台动作失败: {type(e).__name__}: {e}")
                 elif kind == "state":
                     conn = payload
                     self.btn_reconn.config(state="normal")
@@ -852,6 +951,15 @@ class IKFPanel:
 
 def main():
     autostart = "--autostart" in sys.argv
+    if not acquire_single_instance():
+        # 已有实例：自启场景静默退出，手动双击则把它叫出来，绝不新起一份去抢蓝牙链路
+        if not autostart and not focus_existing_window():
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showinfo("iKF-Nano 控制",
+                                "程序已经在后台运行了。\n请看任务栏右下角的托盘图标，双击可打开窗口。")
+            r.destroy()
+        return
     root = tk.Tk()
     IKFPanel(root, autostart=autostart)
     root.mainloop()
