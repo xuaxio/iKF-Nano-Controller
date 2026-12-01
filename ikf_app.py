@@ -27,7 +27,7 @@ from ikf_control import IKF, ANC_MODES, ANC_LEVELS, MODE_NAME, LEVEL_NAME
 import win_audio   # 系统音频输出设备查询/切换（只处理 A2DP，与 BLE 控制通道无关）
 
 APP_NAME = r"IKFControlApp"
-APP_VERSION = "0.1.6"
+APP_VERSION = "0.1.7"
 WIN_TITLE = "iKF-Nano 控制"
 MUTEX_NAME = r"Local\iKF-Nano-Control-SingleInstance"
 
@@ -156,6 +156,7 @@ class IKFOps(threading.Thread):
         self._io = None            # 串行化蓝牙读写（asyncio.Lock，在 run() 里创建）
         self.last_ld = None        # 上次读到的 LDAC，避免每次都重复查询
         self.last_bt = None        # 上次读到的电量
+        self._query_fail = 0       # 连续查询失败次数（用于判定链路其实已断）
 
     def run(self):
         self.loop = asyncio.new_event_loop()
@@ -210,6 +211,7 @@ class IKFOps(threading.Thread):
             self._client = c
             self.wr_uuid = c.wr_uuid
             self.connected = True
+            self._query_fail = 0
             # 先把"正在连接"放开，再回报连接成功：
             # 否则界面已经显示"已连接"，用户点降噪却被告知"还在连接"，要白等一秒多
             self._connecting = False
@@ -226,14 +228,19 @@ class IKFOps(threading.Thread):
             self._connecting = False
 
     def alive(self):
-        """查询底层蓝牙连接是否真实存在（区别于本程序内部 connected 标志）。"""
+        """查询底层蓝牙连接是否真实存在。
+
+        光看 is_connected 不够：耳机切断后 Windows 的该属性可能一直是 True，
+        所以还要结合"查询是否连续失败"（失败会把 connected 置 False）。"""
         c = self._client
         if c is None:
             return False
         try:
-            return bool(c.client.is_connected)
+            if not c.client.is_connected:
+                return False
         except Exception:
             return False
+        return bool(self.connected)
 
     def disconnect(self):
         with self.busy:
@@ -247,6 +254,7 @@ class IKFOps(threading.Thread):
             pass
         self._client = None
         self.connected = False
+        self._query_fail = 0
         self.q.put(("state", False))
         self.q.put(("log", "已断开"))
 
@@ -360,6 +368,7 @@ class IKFOps(threading.Thread):
                     if bt is not None:
                         self.last_bt = bt
             self.q.put(("status", (m, l, ld, bt)))
+            self._query_fail = 0
             if not silent:
                 mode_txt = MODE_NAME.get(m, f"0x{m:02X}") if m is not None else "?"
                 level_txt = LEVEL_NAME.get(l, l) if l is not None else ""
@@ -367,7 +376,17 @@ class IKFOps(threading.Thread):
                 bt_txt = "?" if bt is None else ("—(固件固定100)" if bt == 100 else f"{bt}%")
                 self.q.put(("log", f"状态: {mode_txt}{'-'+str(level_txt) if m==1 else ''}  LDAC={ld_txt}  电量={bt_txt}"))
         except Exception as e:
-            if not silent:
+            # Windows 的 is_connected 未必及时反映耳机已关机/走远：
+            # 只有真去读一次才会失败。连续失败两次就判定链路已断，
+            # 让看门狗重连 —— 否则界面一直显示"已连接"，用户点降噪却毫无反应。
+            self._query_fail += 1
+            if self._query_fail >= 2:
+                if self.connected:
+                    self.connected = False
+                    self.q.put(("state", False))
+                if not silent:
+                    self.q.put(("log", f"查询连续失败，判定链路已断开: {type(e).__name__}"))
+            elif not silent:
                 self.q.put(("log", f"查询失败: {type(e).__name__}: {e}"))
 
 
@@ -597,14 +616,23 @@ class IKFPanel:
                     self.lbl_state.config(text="● 控制通道：未连接", foreground="gray")
                     self._log("检测到蓝牙连接已断开")
                 now = time.monotonic()
-                # 退避重连：连不上时不要每 5 秒死磕，否则反复冲击蓝牙栈，
-                # 会把连接搞成僵死状态（只能重启电脑）。5→10→20→40→60 秒封顶。
-                delay = min(5 * (2 ** self._reconn_backoff), 60)
-                if now - self._last_reconn > delay:
-                    self._last_reconn = now
-                    self._log(f">> 自动重连 ...（第 {self._reconn_backoff + 1} 次尝试）")
-                    self.ops.connect()
-                    self._reconn_backoff = min(self._reconn_backoff + 1, 4)  # 失败则拉长下次间隔
+                if self._restore_stage == "await_reconnect":
+                    # 切 LDAC 引起的断连是预期内的，不该排队等退避。
+                    # 旧版会按 5/10/20/40/60 秒等，体感就是"切完 LDAC 半天不恢复"。
+                    if now - self._last_reconn > 4:
+                        self._last_reconn = now
+                        self._log(">> LDAC 切换后重连 ...")
+                        self.ops.connect()
+                else:
+                    # 退避重连：连不上时不要每 5 秒死磕，否则反复冲击蓝牙栈，
+                    # 会把连接搞成僵死状态（只能重启电脑）。3→6→9→12→15 秒封顶。
+                    # 原来封顶 60 秒，耳机拿远再戴回来要干等一分钟才被认出来。
+                    delay = min(3 * (self._reconn_backoff + 1), 15)
+                    if now - self._last_reconn > delay:
+                        self._last_reconn = now
+                        self._log(f">> 自动重连 ...（第 {self._reconn_backoff + 1} 次尝试）")
+                        self.ops.connect()
+                        self._reconn_backoff = min(self._reconn_backoff + 1, 5)  # 失败则拉长下次间隔
         except Exception as e:
             self._log(f"守护异常: {type(e).__name__}: {e}")
         # 音频端点枚举要走一次 COM + 遍历注册表，没必要每 3 秒都做，15 秒足够
