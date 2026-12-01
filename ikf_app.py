@@ -66,6 +66,25 @@ def save_config(cfg):
         pass
 
 
+LOG_FILE = os.path.join(CONFIG_DIR, "ikf_app.log")
+LOG_MAX_SIZE = 512 * 1024
+
+
+def log_file_line(msg):
+    """日志同时落盘：界面日志一关窗口就没了，出问题只能靠猜。
+    超过 512KB 轮转一次，不会无限增长。"""
+    try:
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX_SIZE:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
+    except Exception:
+        pass
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%m-%d %H:%M:%S')} {msg}\n")
+    except Exception:
+        pass
+
+
 class IKFOps(threading.Thread):
     """后台线程：持有 asyncio 事件循环与耳机连接，执行控制/查询，结果经 queue 回报主线程。"""
     def __init__(self, mac, q):
@@ -112,20 +131,25 @@ class IKFOps(threading.Thread):
         try:
             if self._client is not None:
                 old = self._client
+                was_connected = False
+                try:
+                    was_connected = bool(old.client.is_connected)
+                except Exception:
+                    pass
                 try: await old.disconnect()
                 except Exception: pass
                 self._client = None
-                # 等待旧链路真正释放：先轮询 is_connected，再留一段固定余量。
-                # 旧版只 sleep 0.6 秒就建新连接，链路没释放干净时会被耳机拒绝，
-                # 表现出来就是"断开后就连不上，必须重启"。
-                for _ in range(30):          # 最多等 3 秒
-                    try:
-                        if not old.client.is_connected:
+                # 只有确实还在连着的旧链路才需要等释放；本来就断了的别白等。
+                # 旧版不管三七二十一固定睡 2 秒，手动点重连会有明显的"点了没反应"。
+                if was_connected:
+                    for _ in range(20):          # 最多等 2 秒
+                        try:
+                            if not old.client.is_connected:
+                                break
+                        except Exception:
                             break
-                    except Exception:
-                        break
-                    await asyncio.sleep(0.1)
-                await asyncio.sleep(2.0)     # Windows 蓝牙栈彻底释放句柄还需一点余量
+                        await asyncio.sleep(0.1)
+                    await asyncio.sleep(0.6)     # Windows 蓝牙栈释放句柄的余量
             c = IKF(self.mac)
             await c.connect()
             self._client = c
@@ -211,11 +235,16 @@ class IKFOps(threading.Thread):
 
     async def _set_anc_coro(self, mode, level):
         c = self._client
-        if c is None:
-            self.q.put(("log", "未连接，无法发送"))
+        if c is None or self._connecting:
+            self.q.put(("log", "耳机还没连上（或正在连接），请稍等 1~2 秒再点"))
             return
-        async with self._io:
-            await c.set_anc(mode, level if level is not None else 0x03)
+        try:
+            async with self._io:
+                await c.set_anc(mode, level if level is not None else 0x03)
+        except Exception as e:
+            # 旧版这里没有 try：链路半断时异常被吞掉，点了完全没反应
+            self.q.put(("log", f"降噪指令发送失败: {type(e).__name__}: {e}"))
+            return
         self.q.put(("log", f"已发送降噪指令: 模式=0x{mode:02X} 档=0x{level or 0:02X}"))
         # 只回读降噪本身（约 0.4 秒），不再顺带查 LDAC 和电量，否则界面要等三趟
         await asyncio.sleep(0.3)
@@ -227,11 +256,15 @@ class IKFOps(threading.Thread):
 
     async def _set_ldac_coro(self, on):
         c = self._client
-        if c is None:
-            self.q.put(("log", "未连接，无法发送"))
+        if c is None or self._connecting:
+            self.q.put(("log", "耳机还没连上（或正在连接），请稍等 1~2 秒再点"))
             return
-        async with self._io:
-            await c.set_ldac(on)
+        try:
+            async with self._io:
+                await c.set_ldac(on)
+        except Exception as e:
+            self.q.put(("log", f"LDAC 指令发送失败: {type(e).__name__}: {e}"))
+            return
         self.q.put(("log", f"已发送 LDAC: {'开' if on else '关'} (开/关会短暂断连)"))
         await asyncio.sleep(0.5)
         await self._query_status(full=True)
@@ -302,6 +335,7 @@ class IKFPanel:
         self._last_reconn = time.monotonic()  # 上次自动重连时间戳（防抖，初始=启动时刻）
         self._reconn_backoff = 0   # 连续重连失败次数，用于退避（5→10→20→40→60 秒）
         self._quitting = False     # 正在退出：进门后不再触发新的自动重连
+        self._manual_retry = False # 用户点过重连但被占用的尝试挡掉 → 结束后自动补一次
         self._poll_n = 0           # 轮询计数：每 10 次（约 30 秒）才全量刷新 LDAC/电量
 
         self._build_ui()
@@ -434,8 +468,20 @@ class IKFPanel:
 
     # ---------- 连接 ----------
     def try_connect(self):
+        # 已经连着就别拆链路：旧版会先断开再重连，用户一点就"掉线十几秒"
+        if self.ops.alive():
+            self._log("已连接，无需重连（已刷新状态）")
+            self.ops.query()
+            self._last_reconn = time.monotonic()
+            self._reconn_backoff = 0
+            self.btn_reconn.config(state="normal")
+            return
+        self._last_reconn = time.monotonic()
+        self._reconn_backoff = 0
         if self.ops._connecting:
-            self._log("正在连接中，请稍候 ...")
+            # 上一次尝试还在进行（最长十几秒），先记下来，失败后自动补一次
+            self._manual_retry = True
+            self._log("上一次连接还在进行，结束后自动再试一次")
             return
         self._log(">> 手动重连 ...")
         self.btn_reconn.config(state="disabled")
@@ -443,7 +489,8 @@ class IKFPanel:
         if self.ops.connect() is None:
             # 已被其他连接抢先（或后台未就绪），恢复按钮状态
             self.btn_reconn.config(state="normal")
-            self._log("已有连接正在进行")
+            self._manual_retry = True
+            self._log("已有连接正在进行，结束后自动再试一次")
 
     # ---------- 音频输出（A2DP，与 BLE 控制通道相互独立） ----------
     def _refresh_audio(self):
@@ -715,11 +762,17 @@ class IKFPanel:
                     self.btn_reconn.config(state="normal")
                     if conn:
                         self._reconn_backoff = 0   # 连上了，重置退避计数
+                        self._manual_retry = False
                     self.lbl_state.config(
                         text="● 控制通道：已连接" if conn else "● 控制通道：未连接",
                         foreground="green" if conn else "gray")
                     if conn:
                         self._on_connected()
+                    elif self._manual_retry:
+                        # 用户点过重连，但被上一次尝试挡掉了：这次失败后自动补一次
+                        self._manual_retry = False
+                        self._log(">> 自动补一次手动重连 ...")
+                        self.root.after(1200, self.try_connect)
                 elif kind == "status":
                     m, l, ld, bt = payload
                     self._on_status(m, l, ld, bt)
@@ -782,6 +835,7 @@ class IKFPanel:
             save_config(self.cfg)
 
     def _append_log(self, msg):
+        log_file_line(msg)
         self.log.config(state="normal")
         self.log.insert("end", msg + "\n")
         # 日志框只增不删，长时间挂机（如耳机不在范围反复重连）内存会缓慢增长：

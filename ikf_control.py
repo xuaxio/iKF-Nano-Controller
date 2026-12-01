@@ -70,7 +70,7 @@ class IKF:
 
     # ---------- 连接 ----------
     async def connect(self):
-        self.client = BleakClient(self.mac, timeout=25)
+        self.client = BleakClient(self.mac, timeout=12)
         await self.client.connect()
         # 在 0x00FE 服务里定位 写/通知 特征（按 UUID 末段 f1/f2 识别，兼容 16/128 位表示）
         for svc in self.client.services:
